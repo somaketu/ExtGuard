@@ -2,6 +2,7 @@ use dirs::home_dir;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::env;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Extension {
@@ -9,6 +10,13 @@ struct Extension {
     name: String,
     version: String,
     manifest_version: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AgentInventoryPayload {
+    hostname: String,
+    os_type: String,
+    extensions: Vec<Extension>,
 }
 
 #[tokio::main]
@@ -22,6 +30,47 @@ async fn main() {
     }
     
     println!("Total extensions found: {}", extensions.len());
+    
+    // Gather endpoint info
+    let hostname = env::var("HOSTNAME").unwrap_or_else(|_| "unknown_macos_host".to_string());
+    let os_type = if cfg!(target_os = "macos") {
+        "macos".to_string()
+    } else if cfg!(target_os = "windows") {
+        "windows".to_string()
+    } else {
+        "linux".to_string()
+    };
+
+    let payload = AgentInventoryPayload {
+        hostname,
+        os_type,
+        extensions,
+    };
+
+    println!("Sending payload to ExtGuard API...");
+    
+    // Send data to Python API
+    let client = reqwest::Client::new();
+    let res = client.post("http://127.0.0.1:8000/api/v1/agent/inventory")
+        .json(&payload)
+        .send()
+        .await;
+
+    match res {
+        Ok(response) => {
+            if response.status().is_success() {
+                println!("Successfully reported to ExtGuard API.");
+            } else {
+                eprintln!("API returned error status: {}", response.status());
+                if let Ok(text) = response.text().await {
+                    eprintln!("Error details: {}", text);
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("Failed to connect to ExtGuard API: {}", err);
+        }
+    }
 }
 
 fn resolve_i18n_name(raw_name: &str, ext_version_path: &Path) -> String {
@@ -72,6 +121,7 @@ fn scan_brave_extensions() -> Vec<Extension> {
         None => return found_extensions,
     };
     
+    // Standard macOS Brave profile path
     let brave_ext_dir = home.join("Library/Application Support/BraveSoftware/Brave-Browser/Default/Extensions");
     
     if !brave_ext_dir.exists() {
@@ -79,6 +129,7 @@ fn scan_brave_extensions() -> Vec<Extension> {
         return found_extensions;
     }
 
+    // Read extension IDs
     let ext_ids = match fs::read_dir(&brave_ext_dir) {
         Ok(entries) => entries,
         Err(e) => {
@@ -94,6 +145,7 @@ fn scan_brave_extensions() -> Vec<Extension> {
             Err(_) => continue,
         };
 
+        // Inside the ID folder, there are version folders
         if let Ok(version_dirs) = fs::read_dir(&ext_id_path) {
             for ver_entry in version_dirs.flatten() {
                 let ver_path = ver_entry.path();
